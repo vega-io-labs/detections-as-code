@@ -411,3 +411,45 @@ def test_an_existing_file_without_the_keys_never_gains_them():
     doc = yaml.safe_load(exported(tenant, existing))
     assert doc["severity"] != make_yaml()["severity"]
     assert "isAlwaysEscalatedToIncident" not in doc and "webhookIds" not in doc
+
+
+def test_pull_writes_the_triage_cell_with_its_skills_on_the_cell():
+    vega = make_vega(
+        cells=[
+            {"name": "Triage", "type": "TRIAGE", "query": "", "trigger": False, "instructions": "Check the DC.", "skillIds": ["t1"]},
+            {"name": "trigger", "type": "QUERY", "query": "@X", "trigger": True, "instructions": None, "skillIds": []},
+        ],
+        skills=[{"id": "t1"}, {"id": "t2"}],
+    )
+    doc = yaml.safe_load(exported(vega, None, {"t1": "s1"}))
+    assert doc["cells"] == [
+        {"name": "trigger", "query": "@X", "trigger": True},
+        {"name": "Triage", "type": "triage", "instructions": "Check the DC.", "skillIds": ["s1"]},
+    ]
+    assert doc["skillIds"] == ["t2"]
+
+
+def test_pull_keeps_an_investigation_skill_that_is_also_a_detection_skill():
+    inv = {"name": "Inv", "type": "INVESTIGATION", "query": "", "trigger": False, "instructions": "", "skillIds": ["t1"]}
+    trigger = {"name": "trigger", "type": "QUERY", "query": "@X", "trigger": True, "instructions": None, "skillIds": []}
+    alert = yaml.safe_load(exported(make_vega(cells=[trigger, inv], skills=[{"id": "t1"}]), None, {"t1": "s1"}))
+    assert alert["skillIds"] == ["s1"]
+
+
+def test_pull_leaves_out_a_triage_cell_the_mode_does_not_allow():
+    triage = {"name": "Triage", "type": "TRIAGE", "query": "", "trigger": False, "instructions": "x", "skillIds": []}
+    trigger = {"name": "trigger", "type": "QUERY", "query": "@X", "trigger": True, "instructions": None, "skillIds": []}
+    doc = yaml.safe_load(exported(make_vega(mode="EVIDENCE", cells=[trigger, triage], skills=[]), None, {}))
+    assert all(c.get("type") != "triage" for c in doc.get("cells") or []) and "triage" not in str(doc)
+
+
+def test_existing_file_without_a_triage_cell_is_left_alone():
+    existing = yaml.safe_dump(make_yaml(query="@X"))
+    vega = make_vega(
+        cells=[
+            {"name": "trigger", "type": "QUERY", "query": "@X", "trigger": True, "instructions": None, "skillIds": []},
+            {"name": "Triage", "type": "TRIAGE", "query": "", "trigger": False, "instructions": "", "skillIds": ["t1"]},
+        ],
+        skills=[{"id": "t1"}],
+    )
+    assert detection_matches(yaml.safe_load(existing), vega, {})

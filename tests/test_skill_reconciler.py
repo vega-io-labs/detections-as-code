@@ -362,3 +362,33 @@ def test_pr_lint_of_a_skills_only_repo_without_detections(tmp_path, monkeypatch)
     git("commit", "-qm", "add skill")
     monkeypatch.setattr(sys, "argv", ["pr_validate", "--base-sha", "HEAD~1"])
     assert pr_validate.main() == 0
+
+
+def test_repo_skill_ids_on_a_triage_cell_resolve_to_tenant_ids():
+    doc = make_yaml(
+        query=None,
+        cells=[
+            {"name": "Main", "query": "@X", "trigger": True},
+            {"name": "Triage", "type": "triage", "skillIds": [SKILL_ID, "vega-skill"]},
+        ],
+    )
+    resolved, unresolved = resolve_detection_skill_ids(
+        [doc], [spec()], skill_ids_by_external_id([make_vega_skill()])
+    )
+    assert resolved[0]["cells"][1]["skillIds"] == [SKILL_TENANT_ID, "vega-skill"]
+    assert unresolved == {} and doc["cells"][1]["skillIds"][0] == SKILL_ID
+
+
+def test_pr_lint_checks_skills_named_on_a_cell(tmp_path, monkeypatch):
+    from scripts.pr_validate import detection_skill_ref_checks, load_repo_skill_types
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "skills" / "t").mkdir(parents=True)
+    (tmp_path / "skills" / "t" / "SKILL.md").write_text(make_skill_md(type="tuning"))
+    (tmp_path / "detections").mkdir()
+    (tmp_path / "detections" / "d.yaml").write_text(
+        f"id: x\ncells:\n  - name: T\n    type: triage\n    skillIds: ['{SKILL_ID}']\n  - name: I\n    type: investigation\n    skillIds: ['gone']\n"
+    )
+    checks = detection_skill_ref_checks(tmp_path / "detections", load_repo_skill_types(tmp_path / "skills"), {"gone": "skills/g/SKILL.md"})
+    assert "'cells[0].skillIds[0]' is the TUNING skill" in checks[0].schema_error
+    assert "'cells[1].skillIds[0]' names skill 'gone'" in checks[0].schema_error

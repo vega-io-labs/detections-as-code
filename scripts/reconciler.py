@@ -16,18 +16,32 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
 import yaml
 
 from .client import MODIFY_LABELS_MAX, VegaAPIError, VegaClient
-from .consts import MANAGED_LABEL, UNCLEARABLE_TEXT_FIELDS
-from .consts import DetectionState
+from .consts import MANAGED_LABEL, SKILL_IDS_MAX, UNCLEARABLE_TEXT_FIELDS, DetectionMode
 from .labels import ManagedLabel, is_managed_label
-from .plan import ActionKind, ActionResult, Plan, Planned, SyncReport, Write
+from .plan import (
+    ActionKind,
+    ActionResult,
+    Blocked,
+    Plan,
+    Planned,
+    SyncReport,
+    Write,
+)
 from .translator import (
+    CONTEXT_CELL_TYPES,
+    cell_type,
+    context_cell_allowed,
+    context_cell_payload,
+    detection_skill_ids,
     frequency_interval_seconds,
-    yaml_state,
+    lookback_gap,
+    is_library_file,
+    library_state_input,
     yaml_to_create_input,
     yaml_to_update_input,
 )
@@ -38,9 +52,19 @@ BATCH_SIZE = 100  # createDetections / updateDetections cap per call
 
 @dataclass
 class DetectionPlan(Plan):
-    create_state_overrides: dict[str, DetectionState] = field(
-        default_factory=dict
-    )
+    # Library detections go through setLibraryDetectionsState, which adds one
+    # that is missing and moves one that is there, so both lists share a call.
+    library_adds: list[Write] = field(default_factory=list)
+    library_states: list[Write] = field(default_factory=list)
+    library_overrides: list[Write] = field(default_factory=list)
+
+    def summary(self) -> str:
+        return (
+            f"{super().summary()} "
+            f"library_adds={len(self.library_adds)} "
+            f"library_states={len(self.library_states)} "
+            f"library_overrides={len(self.library_overrides)}"
+        )
 
 
 def _planned(payload: dict[str, Any]) -> Write:
@@ -95,6 +119,10 @@ _UPDATE_DIFF_UNCLEARABLE_FIELDS = (
 )
 
 
+def _same_items(a: list | None, b: list | None) -> bool:
+    return sorted(map(str, a or [])) == sorted(map(str, b or []))
+
+
 def frequency_equal(yaml_value: str, vega_value: str | None) -> bool:
     # A fixed interval is stored as `@every <expr>`, so `60m` reads back as
     # `@every 60m`. Compare the resolved interval where possible so `1h` and
@@ -127,6 +155,36 @@ def normalise_cell_query(query: str | None) -> str:
     return _CELL_REFERENCE_RE.sub("@", (query or "").strip())
 
 
+def with_ui_context_cells(payload: dict[str, Any], vega: dict[str, Any]) -> dict[str, Any]:
+    """Send the tenant's triage/investigation cell back when the file has none.
+
+    A file without one leaves that cell to the UI. The cell is sent back as the
+    tenant has it at this sync, unless the file's mode does not allow it,
+    because skillIds replaces the detection's skills and the triage cell's
+    skills are among them: sending the cell keeps both in step.
+    """
+    mode = DetectionMode(payload["mode"])
+    sent = {cell_type(c) for c in payload.get("cells") or []}
+    kept = [
+        c
+        for c in cells_the_mode_allows(vega.get("cells") or [], payload["mode"])
+        if (kind := cell_type(c)) in CONTEXT_CELL_TYPES and kind not in sent
+    ]
+    if not kept:
+        return payload
+    cells = [
+        context_cell_payload(c["name"], cell_type(c), c.get("instructions"), c.get("skillIds"))
+        for c in kept
+    ]
+    return {
+        **payload,
+        "cells": [*(payload.get("cells") or []), *cells],
+        "skillIds": detection_skill_ids(
+            payload.get("skillIds") or [], cells, mode
+        ),
+    }
+
+
 def _cells_equal(yaml_cells: list, vega_cells: list | None) -> bool:
     if vega_cells is None:
         return False
@@ -143,6 +201,12 @@ def _cells_equal(yaml_cells: list, vega_cells: list | None) -> bool:
             return False
         if bool(a.get("trigger")) != bool(b.get("trigger")):
             return False
+        if cell_type(a) != cell_type(b):
+            return False
+        if (a.get("instructions") or "").strip() != (b.get("instructions") or "").strip():
+            return False
+        if set(a.get("skillIds") or []) != set(b.get("skillIds") or []):
+            return False
     return True
 
 
@@ -152,7 +216,7 @@ def is_no_op_update(
     for f in _UPDATE_DIFF_FIELDS:
         a, b = payload.get(f), vega_state.get(f)
         if isinstance(a, list) and isinstance(b, list):
-            if sorted(map(str, a)) != sorted(map(str, b)):
+            if not _same_items(a, b):
                 return False
         elif a != b:
             return False
@@ -185,42 +249,199 @@ def is_no_op_update(
         payload.get("frequencyCron", ""), vega_state.get("frequencyCron")
     ):
         return False
-    if not _cells_equal(payload.get("cells") or [], vega_state.get("cells")):
+    vega_cells = cells_the_mode_allows(vega_state.get("cells"), payload.get("mode"))
+    if not _cells_equal(payload.get("cells") or [], vega_cells):
         return False
     return True
+
+
+def cells_the_mode_allows(cells: list | None, mode: str | None) -> list | None:
+    # A tenant detection can hold a context cell its mode no longer allows;
+    # the update can't send it back, so it doesn't count as a difference.
+    if cells is None or not mode:
+        return cells
+    m = DetectionMode(mode)
+    return [c for c in cells if context_cell_allowed(cell_type(c), m)]
 
 
 def build_plan(
     yaml_detections: list[dict[str, Any]],
     vega_detections: list[dict[str, Any]],
+    unknown_library_ids: frozenset[str] = frozenset(),
+    library_lookup_errors: Mapping[str, str] | None = None,
 ) -> DetectionPlan:
     vega_by_external_id = {
         d["externalId"]: d for d in vega_detections if d.get("externalId")
     }
-    yaml_by_id = {str(d["id"]): d for d in yaml_detections}
+    yaml_by_id = {str(d["id"]).strip(): d for d in yaml_detections}
 
     plan = DetectionPlan()
 
     for ext_id, ydet in yaml_by_id.items():
-        if ext_id in vega_by_external_id:
-            update_payload = yaml_to_update_input(ydet)
-            if is_no_op_update(update_payload, vega_by_external_id[ext_id]):
+        vdet = vega_by_external_id.get(ext_id)
+        if is_library_file(ydet):
+            _plan_library(plan, ydet, vdet, unknown_library_ids, library_lookup_errors or {})
+            continue
+        if vdet is not None and is_library(vdet):
+            # An update would turn Vega's detection into a custom copy that no
+            # longer gets library updates, so the file has to say it is one.
+            plan.blocked.append(
+                Blocked(
+                    "update",
+                    ext_id,
+                    str(ydet.get("name") or ext_id),
+                    "this id is a Vega library detection in the tenant. Write "
+                    "the file as a library detection (id, name, library: true, "
+                    "state); the next pull does it for you",
+                )
+            )
+            continue
+        if vdet is not None:
+            update_payload = with_ui_context_cells(yaml_to_update_input(ydet), vdet)
+            if len(update_payload.get("skillIds") or []) > SKILL_IDS_MAX:
+                plan.blocked.append(
+                    Blocked(
+                        "update",
+                        ext_id,
+                        str(ydet.get("name") or ext_id),
+                        f"'skillIds' plus the skills of the triage cell kept from "
+                        f"the UI name {len(update_payload['skillIds'])} skills; a "
+                        f"detection takes at most {SKILL_IDS_MAX}. Remove some "
+                        f"from 'skillIds', or write the triage cell into the file",
+                    )
+                )
+                continue
+            if is_no_op_update(update_payload, vdet):
                 plan.no_op_updates += 1
                 continue
             plan.updates.append(_planned(update_payload))
         else:
             plan.creates.append(_planned(yaml_to_create_input(ydet)))
-            desired_state = yaml_state(ydet)
-            if desired_state != DetectionState.ENABLED:
-                plan.create_state_overrides[ext_id] = desired_state
 
     for ext_id, vdet in vega_by_external_id.items():
-        if ext_id not in yaml_by_id and not is_library(vdet):
-            plan.deletes.append(
-                Planned(ext_id, vdet.get("name") or "<unknown>", vdet["id"])
-            )
+        if ext_id in yaml_by_id:
+            continue
+        # A library detection is removed only when this repository added or
+        # adopted it, which the label records. Repositories from before
+        # library files existed therefore never remove one.
+        if is_library(vdet) and not _has_managed_label(vdet):
+            continue
+        plan.deletes.append(
+            Planned(ext_id, vdet.get("name") or "<unknown>", vdet["id"])
+        )
 
     return plan
+
+
+def _plan_library(
+    plan: DetectionPlan,
+    ydet: dict[str, Any],
+    vdet: dict[str, Any] | None,
+    unknown_library_ids: frozenset[str],
+    library_lookup_errors: Mapping[str, str],
+) -> None:
+    payload = library_state_input(ydet)
+    ext_id, name = payload["libraryDetectionId"], payload["name"]
+    edits = payload["edits"]
+    if vdet is None and ext_id in library_lookup_errors:
+        reason = f"could not look this id up in the Vega library: {library_lookup_errors[ext_id]}"
+        plan.blocked.append(Blocked("add", ext_id, name, reason))
+        return
+    if vdet is None and ext_id in unknown_library_ids:
+        reason = (
+            "no Vega library detection has this id. Copy the id from "
+            "the library in the Vega UI or from listLibraryDetections"
+        )
+        plan.blocked.append(Blocked("add", ext_id, name, reason))
+        return
+    if vdet is None and edits:
+        plan.blocked.append(
+            Blocked(
+                "add",
+                ext_id,
+                name,
+                "this library detection is not in the tenant yet. Commit it with "
+                "only id, name, library and state first; change its fields once "
+                "it is in the tenant",
+            )
+        )
+        return
+    if vdet is None:
+        plan.library_adds.append(Planned(ext_id, name, payload))
+        return
+    fields = library_field_changes(edits, vdet)
+    if not is_library(vdet):
+        plan.blocked.append(
+            Blocked(
+                "update" if fields else "set_state",
+                ext_id,
+                name,
+                "the tenant detection with this id is no longer connected to "
+                "the Vega library (it was cloned in the UI, or changed before "
+                "library customization, which made it your own copy). Remove "
+                "'library: true' and give the file the detection's fields; the "
+                "next pull does it for you",
+            )
+        )
+        return
+    if fields:
+        gap = lookback_gap(
+            fields.get("frequencyCron", vdet.get("frequencyCron")),
+            fields.get("lookBackSeconds", vdet.get("lookBackSeconds")),
+        )
+        if gap:
+            plan.blocked.append(
+                Blocked(
+                    "override",
+                    ext_id,
+                    name,
+                    f"lookBackSeconds would be shorter than the {gap}s "
+                    f"frequencyCron interval, so runs would skip the data "
+                    f"between them. Set lookBackSeconds to at least {gap}",
+                )
+            )
+            if vdet.get("state") != payload["state"]:
+                plan.library_states.append(Planned(ext_id, name, payload))
+            return
+        # Only the changed fields go out: the API keeps every field it is sent
+        # as an override, even one equal to Vega's value, and that field stops
+        # following Vega. The name is never sent for the same reason.
+        plan.library_overrides.append(Planned(ext_id, name, {"externalId": ext_id, **fields}))
+    if vdet.get("state") != payload["state"]:
+        plan.library_states.append(Planned(ext_id, name, payload))
+    elif not fields:
+        plan.no_op_updates += 1
+
+
+_LIBRARY_UNORDERED_LISTS = ("mitreTechniques", "references", "deduplicationFields")
+
+
+def library_field_changes(edits: dict[str, Any], vdet: dict[str, Any]) -> dict[str, Any]:
+    changes: dict[str, Any] = {}
+    for key, want in edits.items():
+        have = vdet.get(key)
+        if key in _LIBRARY_UNORDERED_LISTS:
+            same = _same_items(want, have)
+        elif key in _UPDATE_DIFF_ORDERED_FIELDS:
+            same = list(want) == list(have or [])
+        elif key == "deduplicationWindowSeconds":
+            same = (want or 0) == (have or 0)
+        elif key == "frequencyCron":
+            same = frequency_equal(want, have)
+        elif isinstance(want, str):
+            same = want.strip() == (have or "").strip()
+        else:
+            same = want == have
+        if not same:
+            changes[key] = want
+    return changes
+
+
+def _has_managed_label(vega_detection: dict[str, Any]) -> bool:
+    return any(
+        is_managed_label(lbl.get("name") or "")
+        for lbl in vega_detection.get("labels") or []
+    )
 
 
 def is_library(vega_detection: dict[str, Any]) -> bool:
@@ -249,10 +470,8 @@ def _apply_batched(
             # not per-detection validation. Helps readers of the report
             # distinguish "API was down" from "100 rules are broken".
             err = f"batch API error: {e}"
-            for p in batch:
-                report.add(
-                    ActionResult(kind, p["externalId"], p["name"], False, err)
-                )
+            for entry in entries_batch:
+                report.add(ActionResult(kind, entry.external_id, entry.name, False, err))
             continue
         # The API returns one result per requested detection, in request order.
         # Match by position rather than by name: names are not unique across a
@@ -260,10 +479,10 @@ def _apply_batched(
         # Fall back to name matching only if the counts somehow diverge.
         results = response.get("results", [])
         if len(results) == len(batch):
-            matched = list(zip(batch, results))
+            matched = list(zip(entries_batch, results))
         else:
             by_name = {r.get("name"): r for r in results}
-            matched = [(p, by_name.get(p["name"])) for p in batch]
+            matched = [(e, by_name.get(e.payload.get("name", e.name))) for e in entries_batch]
 
         # Each call is a single transaction: unless the whole batch validates,
         # nothing is written. Reporting the valid entries as applied would be a
@@ -274,8 +493,8 @@ def _apply_batched(
         summary = response.get("summary") or {}
         committed = bool(summary.get("committed"))
         rejected = [
-            p["externalId"]
-            for p, res in matched
+            e.external_id
+            for e, res in matched
             if not (res and res.get("status") == "VALID")
         ]
         if "committed" not in summary:
@@ -292,13 +511,13 @@ def _apply_batched(
                 f"{', ...' if len(rejected) > 5 else ''})"
             )
 
-        for p, res in matched:
+        for e, res in matched:
             if res and res.get("status") == "VALID":
                 report.add(
                     ActionResult(
                         kind,
-                        p["externalId"],
-                        p["name"],
+                        e.external_id,
+                        e.name,
                         committed,
                         None if committed else rollback_note,
                         object_id=(res.get("detection") or {}).get("id"),
@@ -308,67 +527,100 @@ def _apply_batched(
                 err = (
                     _format_errors(res.get("errors") or [])
                     if res
-                    else f"missing result for {p['name']!r}"
+                    else f"missing result for {e.name!r}"
                 )
-                report.add(
-                    ActionResult(kind, p["externalId"], p["name"], False, err)
-                )
+                report.add(ActionResult(kind, e.external_id, e.name, False, err))
 
 
-def _apply_state_overrides(
+def _apply_library(
     client: VegaClient, plan: DetectionPlan, report: SyncReport
 ) -> None:
-    if not plan.create_state_overrides:
-        return
-    try:
-        vega_now = {d["externalId"]: d for d in client.get_detections()}
-    except (VegaAPIError, RuntimeError) as e:
-        for ext_id in plan.create_state_overrides:
-            report.add(
-                ActionResult(
-                    "set_state",
-                    ext_id,
-                    "<unknown>",
-                    False,
-                    f"could not refetch detections: {e}",
-                )
-            )
-        return
+    by_state: dict[str, list[tuple[ActionKind, Write]]] = {}
+    for kind, entries in (("add", plan.library_adds), ("set_state", plan.library_states)):
+        for entry in entries:
+            by_state.setdefault(entry.payload["state"], []).append((kind, entry))
 
-    # Group by target state so each unique state needs only chunked calls,
-    # not one call per detection. Each triple is (system_id, external_id, name).
-    by_state: dict[DetectionState, list[tuple[str, str, str]]] = {}
-    for ext_id, state in plan.create_state_overrides.items():
-        d = vega_now.get(ext_id)
-        if not d or not d.get("id"):
-            report.add(
-                ActionResult(
-                    "set_state",
-                    ext_id,
-                    "<unknown>",
-                    False,
-                    "detection not found after create",
-                )
-            )
-            continue
-        by_state.setdefault(state, []).append(
-            (d["id"], ext_id, d.get("name") or ext_id)
-        )
-
-    for state, triples in by_state.items():
-        for batch in chunks(triples, BATCH_SIZE):
-            ids = [t[0] for t in batch]
+    for state, entries in by_state.items():
+        for batch in chunks(entries, BATCH_SIZE):
+            ids = [e.external_id for _, e in batch]
             try:
-                client.set_detections_state(ids, state.value)
+                response = client.set_library_detections_state(ids, state)
             except (VegaAPIError, RuntimeError) as e:
-                err = f"batch API error: {e}"
-                for _, ext_id, name in batch:
+                for kind, entry in batch:
                     report.add(
-                        ActionResult("set_state", ext_id, name, False, err)
+                        ActionResult(
+                            kind, entry.external_id, entry.name, False,
+                            f"batch API error: {e}",
+                        )
                     )
                 continue
-            for _, ext_id, name in batch:
-                report.add(ActionResult("set_state", ext_id, name, True))
+            results = {
+                r.get("libraryDetectionId"): r for r in response.get("results") or []
+            }
+            errors: dict[int, dict[str, Any]] = {}
+            for err in response.get("userErrors") or []:
+                path = err.get("path") or []
+                if path and str(path[-1]).isdigit():
+                    errors[int(path[-1])] = err
+            for i, (kind, entry) in enumerate(batch):
+                res = results.get(entry.external_id) or {}
+                if res.get("status") in ("ADDED", "UPDATED", "UNCHANGED"):
+                    report.add(
+                        ActionResult(
+                            kind, entry.external_id, entry.name, True,
+                            object_id=(res.get("detection") or {}).get("id"),
+                        )
+                    )
+                    continue
+                err = errors.get(i)
+                message = (
+                    f"{err.get('code')}: {err.get('message')}"
+                    if err
+                    else f"library detection not set to {state} "
+                    f"(status {res.get('status') or 'missing'})"
+                )
+                report.add(
+                    ActionResult(kind, entry.external_id, entry.name, False, message)
+                )
+
+
+def _apply_overrides(client: VegaClient, entries: list[Write], report: SyncReport) -> None:
+    # Library detections are saved one at a time, so each override is its own
+    # call and its own result. On a tenant without library customization the
+    # same update makes the rule the organization's own copy for good, and the
+    # public API can't tell DaC beforehand, so the first copy stops the rest.
+    for i, entry in enumerate(entries):
+        try:
+            response = client.update_detections([entry.payload])
+        except (VegaAPIError, RuntimeError) as e:
+            report.add(ActionResult("override", entry.external_id, entry.name, False, f"API error: {e}"))
+            continue
+        res = (response.get("results") or [{}])[0]
+        detection = res.get("detection") or {}
+        if res.get("status") != "VALID":
+            report.add(ActionResult("override", entry.external_id, entry.name, False, _format_errors(res.get("errors") or [])))
+            continue
+        if (detection.get("createdBy") or {}).get("principalType") not in (None, "vega_library"):
+            report.add(
+                ActionResult(
+                    "override", entry.external_id, entry.name, False,
+                    "this tenant doesn't have library customization, so the change "
+                    "made the rule your own copy, which no longer gets Vega's "
+                    "updates. No more overrides were sent; ask Vega to turn on "
+                    "library customization",
+                    object_id=detection.get("id"),
+                )
+            )
+            for rest in entries[i + 1 :]:
+                report.add(
+                    ActionResult(
+                        "override", rest.external_id, rest.name, False,
+                        "not sent: an earlier override made a rule your own copy "
+                        "(no library customization on this tenant)",
+                    )
+                )
+            return
+        report.add(ActionResult("override", entry.external_id, entry.name, True, object_id=detection.get("id")))
 
 
 def execute_plan(
@@ -376,8 +628,9 @@ def execute_plan(
 ) -> SyncReport:
     report = SyncReport()
     _apply_batched("create", plan.creates, client.create_detections, report)
-    _apply_state_overrides(client, plan, report)
     _apply_batched("update", plan.updates, client.update_detections, report)
+    _apply_library(client, plan, report)
+    _apply_overrides(client, plan.library_overrides, report)
 
     if not skip_deletes:
         for entry in plan.deletes:
@@ -403,7 +656,7 @@ def unlabelled_detections(
         d
         for d in vega_detections
         if d.get("externalId") in managed_ids
-        and not any(is_managed_label(lbl.get("name") or "") for lbl in d.get("labels") or [])
+        and not _has_managed_label(d)
     ]
 
 
@@ -419,7 +672,7 @@ def label_managed_detections(
     targets |= {
         r.object_id: (r.external_id, r.name)
         for r in report.results
-        if r.success and r.kind == "create" and r.object_id
+        if r.success and r.kind in ("create", "add") and r.object_id
     }
     if not targets:
         return
