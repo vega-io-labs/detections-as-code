@@ -24,7 +24,7 @@ every other detection in the same batch.
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Callable, Iterable
 
 from .consts import (
     ACTOR_TARGET_FIELDS_MAX,
@@ -40,7 +40,11 @@ from .consts import (
     NAME_MAX_LEN,
     REMOVED_FIELDS,
     SEVERITY_MAP,
+    INVESTIGATION_CELL_SKILLS_MAX,
+    INVESTIGATION_INSTRUCTIONS_MAX_CHARS,
     SKILL_IDS_MAX,
+    TRIAGE_CELL_SKILLS_MAX,
+    TRIAGE_INSTRUCTIONS_MAX_BYTES,
     WEBHOOK_IDS_MAX,
     UNCLEARABLE_TEXT_FIELDS,
     VALID_STATES,
@@ -114,6 +118,19 @@ def _ensure_list(value: Any) -> list:
     return [value]
 
 
+def map_skill_ids(values: Iterable[Any], to_id: Callable[[str], str]) -> list[str]:
+    out: list[str] = []
+    for value in values:
+        mapped = to_id(str(value).strip())
+        if mapped not in out:
+            out.append(mapped)
+    return out
+
+
+def cells_key(detection: dict[str, Any]) -> str | None:
+    return next((k for k in ("cells", "detectionCells") if isinstance(detection.get(k), list)), None)
+
+
 def _resolve_cells_field(detection: dict[str, Any]) -> list | None:
     """Return the cells list from either `cells` or `detectionCells` alias."""
     for key in ("cells", "detectionCells"):
@@ -157,6 +174,13 @@ def frequency_interval_seconds(frequency: str) -> int | None:
     return None
 
 
+def lookback_gap(frequency: str | None, lookback: Any) -> int | None:
+    interval = frequency_interval_seconds(frequency) if frequency else None
+    if interval and isinstance(lookback, int) and lookback < interval:
+        return interval
+    return None
+
+
 def _validate_frequency(frequency: str, ext_id: str) -> int | None:
     """Validate the schedule and return its interval in seconds when known."""
     is_fixed = bool(_FIXED_INTERVAL_RE.match(frequency)) and frequency != ""
@@ -184,6 +208,23 @@ def _validate_frequency(frequency: str, ext_id: str) -> int | None:
             f"{FREQUENCY_INTERVAL_SECONDS_MAX}s"
         )
     return interval
+
+
+def _validate_lookback(value: Any, interval: int | None, ext_id: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(
+            f"{ext_id}: 'lookBackSeconds' must be an integer number of "
+            f"seconds (got {value!r})"
+        )
+    # A lookback shorter than the schedule leaves gaps between runs, so the
+    # server rejects it outright.
+    if not (interval or 1) <= value <= LOOKBACK_SECONDS_MAX:
+        floor_hint = f"the {interval}s 'frequencyCron' interval" if interval else "1 second"
+        raise ValueError(
+            f"{ext_id}: 'lookBackSeconds' must be >= {floor_hint} and <= "
+            f"{LOOKBACK_SECONDS_MAX} (got {value})"
+        )
+    return value
 
 
 def _validate_grouping(detection: dict[str, Any], ext_id: str) -> None:
@@ -327,25 +368,136 @@ def _validate_deduplication_window(value: Any, ext_id: str) -> int:
     return value
 
 
-def _require_nonempty_string(detection: dict[str, Any], field: str) -> str:
+def _require_nonempty_string(
+    detection: dict[str, Any], field: str, where: str | None = None
+) -> str:
     value = detection.get(field)
+    where = where or detection.get("id", "<no id>")
     if value is None:
-        raise ValueError(
-            f"{detection.get('id', '<no id>')}: missing required field '{field}'"
-        )
+        raise ValueError(f"{where}: missing required field '{field}'")
     if not isinstance(value, str):
-        raise ValueError(
-            f"{detection['id']}: '{field}' must be a string, got "
-            f"{type(value).__name__}"
-        )
+        raise ValueError(f"{where}: '{field}' must be a string, got {type(value).__name__}")
     if not value.strip():
-        raise ValueError(
-            f"{detection['id']}: '{field}' must be a non-empty string"
-        )
+        raise ValueError(f"{where}: '{field}' must be a non-empty string")
     return value
 
 
-def _build_cells(detection: dict[str, Any], ext_id: str) -> list[dict[str, Any]]:
+def detection_skill_ids(
+    top_level: list[Any], cells: list[dict[str, Any]], mode: DetectionMode
+) -> list[str]:
+    # The API rejects an update whose skillIds leave out a skill of the TRIAGE
+    # cell, and the list replaces the detection's skills. A file lists a skill
+    # on its cell only, so the triage cell's skills are added here. Investigation
+    # skills stay on their cell.
+    out = [str(s).strip() for s in top_level]
+    if mode != DetectionMode.ALERT:
+        return out
+    for cell in cells:
+        if cell_type(cell) != "TRIAGE":
+            continue
+        for skill in cell.get("skillIds") or []:
+            if skill not in out:
+                out.append(skill)
+    return out
+
+
+def _merged_skill_ids(
+    detection: dict[str, Any], cells: list[dict[str, Any]], mode: DetectionMode, ext_id: str
+) -> list[str]:
+    merged = detection_skill_ids(_ensure_list(detection.get("skillIds")), cells, mode)
+    if len(merged) > SKILL_IDS_MAX:
+        raise ValueError(
+            f"{ext_id}: 'skillIds' and the triage cell's skillIds together name "
+            f"{len(merged)} skills; a detection takes at most {SKILL_IDS_MAX}"
+        )
+    return merged
+
+
+CELL_TYPES: tuple[str, ...] = ("QUERY", "TRIAGE", "INVESTIGATION")
+CONTEXT_CELL_TYPES: frozenset[str] = frozenset({"TRIAGE", "INVESTIGATION"})
+
+
+def cell_type(cell: dict[str, Any]) -> str:
+    return str(cell.get("type") or "QUERY").strip().upper()
+
+
+def _cell_skill_ids(cell: dict[str, Any], label: str, cap: int, ext_id: str) -> list[str]:
+    values = cell.get("skillIds")
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        raise ValueError(f"{ext_id}: {label}.skillIds must be a list")
+    if len(values) > cap:
+        raise ValueError(
+            f"{ext_id}: {label}.skillIds accepts at most {cap} entries (got {len(values)})"
+        )
+    out: list[str] = []
+    for j, value in enumerate(values):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{ext_id}: {label}.skillIds[{j}] must be a non-empty string")
+        if value.strip() in out:
+            raise ValueError(f"{ext_id}: {label}.skillIds[{j}] {value!r} is duplicated")
+        out.append(value.strip())
+    return out
+
+
+def _context_cell(
+    cell: dict[str, Any], kind: str, label: str, mode: DetectionMode, ext_id: str
+) -> dict[str, Any]:
+    if str(cell.get("query") or "").strip():
+        raise ValueError(f"{ext_id}: {label} is a {kind.lower()} cell and cannot have a query")
+    if cell.get("trigger"):
+        raise ValueError(f"{ext_id}: {label} is a {kind.lower()} cell; the trigger must be a query cell")
+    if not context_cell_allowed(kind, mode):
+        if kind == "TRIAGE":
+            raise ValueError(
+                f"{ext_id}: {label}: a triage cell is only allowed in alert mode "
+                f"(mode is {mode.value.lower()})"
+            )
+        raise ValueError(f"{ext_id}: {label}: an investigation cell is not allowed in monitor mode")
+    instructions = cell.get("instructions")
+    if instructions is not None and not isinstance(instructions, str):
+        raise ValueError(f"{ext_id}: {label}.instructions must be a string")
+    instructions = instructions or ""
+    if kind == "TRIAGE" and len(instructions.encode("utf-8")) > TRIAGE_INSTRUCTIONS_MAX_BYTES:
+        raise ValueError(
+            f"{ext_id}: {label}.instructions must be at most "
+            f"{TRIAGE_INSTRUCTIONS_MAX_BYTES // 1024} KB"
+        )
+    if kind == "INVESTIGATION" and len(instructions) > INVESTIGATION_INSTRUCTIONS_MAX_CHARS:
+        raise ValueError(
+            f"{ext_id}: {label}.instructions must be at most "
+            f"{INVESTIGATION_INSTRUCTIONS_MAX_CHARS} characters"
+        )
+    cap = TRIAGE_CELL_SKILLS_MAX if kind == "TRIAGE" else INVESTIGATION_CELL_SKILLS_MAX
+    skill_ids = _cell_skill_ids(cell, label, cap, ext_id)
+    if kind == "INVESTIGATION" and not skill_ids and not instructions.strip():
+        raise ValueError(f"{ext_id}: {label}: an investigation cell needs skillIds, instructions or both")
+    return context_cell_payload(cell["name"], kind, instructions, skill_ids)
+
+
+def context_cell_allowed(kind: str, mode: DetectionMode) -> bool:
+    if kind == "TRIAGE":
+        return mode == DetectionMode.ALERT
+    if kind == "INVESTIGATION":
+        return mode != DetectionMode.MONITOR
+    return True
+
+
+def context_cell_payload(
+    name: str, kind: str, instructions: str | None, skill_ids: list[str] | None
+) -> dict[str, Any]:
+    out: dict[str, Any] = {"name": name, "query": "", "trigger": False, "type": kind}
+    if instructions:
+        out["instructions"] = instructions
+    if skill_ids:
+        out["skillIds"] = list(skill_ids)
+    return out
+
+
+def _build_cells(
+    detection: dict[str, Any], ext_id: str, mode: DetectionMode
+) -> list[dict[str, Any]]:
     has_query = bool(detection.get("query"))
     cells_list = _resolve_cells_field(detection)
     has_cells = cells_list is not None
@@ -383,6 +535,22 @@ def _build_cells(detection: dict[str, Any], ext_id: str) -> list[dict[str, Any]]
                 f"{ext_id}: cells[{i}].name {name!r} is duplicated"
             )
         seen_names.add(name)
+        kind = cell_type(cell)
+        if kind not in CELL_TYPES:
+            raise ValueError(
+                f"{ext_id}: cells[{i}].type {cell.get('type')!r} must be "
+                f"query, triage or investigation"
+            )
+        if kind in CONTEXT_CELL_TYPES:
+            if any(cell_type(c) == kind for c in out):
+                raise ValueError(f"{ext_id}: at most one {kind.lower()} cell per detection")
+            out.append(_context_cell(cell, kind, f"cells[{i}]", mode, ext_id))
+            continue
+        if cell.get("instructions") is not None or cell.get("skillIds") is not None:
+            raise ValueError(
+                f"{ext_id}: cells[{i}] is a query cell; instructions and skillIds "
+                f"belong on a triage or investigation cell"
+            )
         cell_query = cell.get("query")
         if not isinstance(cell_query, str) or not cell_query.strip():
             raise ValueError(
@@ -435,29 +603,11 @@ def yaml_to_create_input(detection: dict[str, Any]) -> dict[str, Any]:
             f"(got {len(name)})"
         )
 
-    cells = _build_cells(detection, ext_id)
+    cells = _build_cells(detection, ext_id, _mode_to_enum(detection.get("mode")))
     frequency = _require_nonempty_string(detection, "frequencyCron").strip()
     interval = _validate_frequency(frequency, ext_id)
 
-    lookback_raw = detection["lookBackSeconds"]
-    if not isinstance(lookback_raw, int) or isinstance(lookback_raw, bool):
-        raise ValueError(
-            f"{ext_id}: 'lookBackSeconds' must be an integer number of "
-            f"seconds (got {lookback_raw!r})"
-        )
-    # A lookback shorter than the schedule leaves gaps between runs, so the
-    # server rejects it outright.
-    minimum_lookback = interval or 1
-    if not minimum_lookback <= lookback_raw <= LOOKBACK_SECONDS_MAX:
-        floor_hint = (
-            f"the {interval}s 'frequencyCron' interval"
-            if interval
-            else "1 second"
-        )
-        raise ValueError(
-            f"{ext_id}: 'lookBackSeconds' must be >= {floor_hint} and <= "
-            f"{LOOKBACK_SECONDS_MAX} (got {lookback_raw})"
-        )
+    lookback_raw = _validate_lookback(detection["lookBackSeconds"], interval, ext_id)
 
     _validate_mitre_techniques(detection, ext_id)
     _validate_entity_fields(detection, ext_id)
@@ -475,6 +625,7 @@ def yaml_to_create_input(detection: dict[str, Any]) -> dict[str, Any]:
         "frequencyCron": frequency,
         "lookBackSeconds": lookback_raw,
         "mode": mode.value,
+        "state": _state_to_enum(detection.get("state")).value,
         "mitreTechniques": _ensure_list(detection.get("mitreTechniques")),
         "logicDescription": detection.get("logicDescription") or "",
         "attackScenario": detection.get("attackScenario") or "",
@@ -487,7 +638,7 @@ def yaml_to_create_input(detection: dict[str, Any]) -> dict[str, Any]:
         ),
         "actorFields": _ensure_list(detection.get("actorFields")),
         "targetFields": _ensure_list(detection.get("targetFields")),
-        "skillIds": _ensure_list(detection.get("skillIds")),
+        "skillIds": _merged_skill_ids(detection, cells, mode, ext_id),
         "cells": cells,
     }
     # Both grouping fields are omitted unless the YAML sets them. The API reads
@@ -511,6 +662,100 @@ def yaml_to_create_input(detection: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+LIBRARY_KEYS: frozenset[str] = frozenset({"id", "name", "library", "state"})
+# Fields a library file may change. On a tenant without library customization
+# the API turns the detection into the organization's own copy on the first
+# such change, which stops Vega's updates for it.
+LIBRARY_EDIT_KEYS: tuple[str, ...] = (
+    "severity",
+    "mitreTechniques",
+    "references",
+    "deduplicationFields",
+    "deduplicationWindowSeconds",
+    "actorFields",
+    "targetFields",
+    "logicDescription",
+    "attackScenario",
+    "frequencyCron",
+    "lookBackSeconds",
+)
+
+
+def is_library_file(detection: dict[str, Any]) -> bool:
+    return "library" in detection and detection["library"] is not False
+
+
+def library_state_input(detection: dict[str, Any]) -> dict[str, Any]:
+    ext_id = str(detection.get("id") or "").strip()
+    where = ext_id or "<no id>"
+    if detection["library"] is not True:
+        raise ValueError(
+            f"{where}: 'library' must be true. Remove the key for a detection "
+            f"written in this repository"
+        )
+    if not ext_id:
+        raise ValueError(f"{where}: missing required field 'id'")
+    if not _UUID_RE.match(ext_id) or ext_id != ext_id.lower():
+        raise ValueError(
+            f"{where}: 'id' of a library detection must be its id in the Vega "
+            f"library, a lowercase UUID"
+        )
+    extra = sorted(str(k) for k in set(detection) - LIBRARY_KEYS - set(LIBRARY_EDIT_KEYS))
+    if extra:
+        raise ValueError(
+            f"{where}: {', '.join(repr(k) for k in extra)} cannot be set in a "
+            f"Vega library detection file. It takes 'state' and these fields: "
+            f"{', '.join(LIBRARY_EDIT_KEYS)}, which are saved as your overrides "
+            f"while the rule stays connected to the library. Vega's query and "
+            f"cells can't be changed while it is connected: clone the rule in the "
+            f"Vega UI, and the next pull writes the clone as your own detection"
+        )
+    if detection.get("state") is None:
+        raise ValueError(f"{where}: missing required field 'state'")
+    name = detection.get("name")
+    if name is not None and (not isinstance(name, str) or not name.strip()):
+        raise ValueError(f"{where}: 'name' must be a non-empty string")
+    return {
+        "libraryDetectionId": ext_id,
+        "name": (name or ext_id).strip(),
+        "state": _state_to_enum(detection["state"]).value,
+        "edits": _library_edits(detection, where),
+    }
+
+
+def _library_edits(detection: dict[str, Any], where: str) -> dict[str, Any]:
+    edits: dict[str, Any] = {}
+    if "severity" in detection:
+        edits["severity"] = _severity_to_enum(detection["severity"])
+    _validate_mitre_techniques(detection, where)
+    _validate_entity_fields(detection, where)
+    for key in ("mitreTechniques", "references", "deduplicationFields", "actorFields", "targetFields"):
+        if key in detection:
+            edits[key] = _ensure_list(detection[key])
+    if "deduplicationWindowSeconds" in detection:
+        edits["deduplicationWindowSeconds"] = _validate_deduplication_window(
+            detection["deduplicationWindowSeconds"], where
+        )
+    for key in ("logicDescription", "attackScenario"):
+        if key in detection:
+            edits[key] = _require_nonempty_string(detection, key, where)
+    interval = None
+    if "frequencyCron" in detection:
+        frequency = _require_nonempty_string(detection, "frequencyCron", where).strip()
+        interval = _validate_frequency(frequency, where)
+        edits["frequencyCron"] = frequency
+    if "lookBackSeconds" in detection:
+        edits["lookBackSeconds"] = _validate_lookback(detection["lookBackSeconds"], interval, where)
+    return edits
+
+
+def validate_detection_file(detection: dict[str, Any]) -> None:
+    if is_library_file(detection):
+        library_state_input(detection)
+    else:
+        yaml_to_create_input(detection)
+
+
 def create_only_warnings(detection: dict[str, Any]) -> list[str]:
     """Rules the API applies to new detections but not to updates.
 
@@ -520,6 +765,21 @@ def create_only_warnings(detection: dict[str, Any]) -> list[str]:
     back every detection sent with it.
     """
     warnings: list[str] = []
+    if is_library_file(detection):
+        changed = [k for k in LIBRARY_EDIT_KEYS if k in detection]
+        if changed:
+            warnings.append(
+                f"this file sets fields on a Vega library detection ({', '.join(changed)}). "
+                f"A value that differs from the detection in Vega is saved as your "
+                f"override when merged: the rule stays connected to the library, and "
+                f"that field keeps your value instead of Vega's updates; a list "
+                f"replaces Vega's whole list. Removing it "
+                f"from the file later does not undo that; reset it in the Vega UI. "
+                f"On a tenant without library customization, the same change makes "
+                f"the rule your own copy instead. The sync dry run lists it under "
+                f"'override library fields'"
+            )
+        return warnings
     cells = _resolve_cells_field(detection) or []
     for i, cell in enumerate(cells):
         name = cell.get("name") if isinstance(cell, dict) else None
@@ -535,11 +795,7 @@ def create_only_warnings(detection: dict[str, Any]) -> list[str]:
 
 
 def yaml_to_update_input(detection: dict[str, Any]) -> dict[str, Any]:
-    create = yaml_to_create_input(detection)
-    payload = {
-        **create,
-        "state": _state_to_enum(detection.get("state")).value,
-    }
+    payload = yaml_to_create_input(detection)
     # updateDetections rejects an empty description, while createDetections
     # requires the key, so an omitted description is sent empty on create and
     # left out on update, where it keeps the tenant value.
@@ -547,7 +803,3 @@ def yaml_to_update_input(detection: dict[str, Any]) -> dict[str, Any]:
         if not payload[key]:
             del payload[key]
     return payload
-
-
-def yaml_state(detection: dict[str, Any]) -> DetectionState:
-    return _state_to_enum(detection.get("state"))

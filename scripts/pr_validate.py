@@ -41,7 +41,7 @@ from .consts import (
 )
 from .memory_translator import MemorySpec, memory_warnings, parse_memory
 from .skill_translator import parse_skill
-from .translator import create_only_warnings, yaml_to_create_input
+from .translator import cells_key, create_only_warnings, validate_detection_file
 from .utils import duplicate_message, skill_files, yaml_files
 
 console = Console()
@@ -141,7 +141,7 @@ def schema_check(file_path: Path) -> FileCheck:
         check.schema_error = "empty file"
         return check
     try:
-        yaml_to_create_input(doc)
+        validate_detection_file(doc)
         check.schema_ok = True
         check.warnings = create_only_warnings(doc)
     except (ValueError, KeyError) as e:
@@ -222,20 +222,25 @@ def detection_skill_ref_checks(
         if not isinstance(doc, dict):
             continue
         problems: list[str] = []
-        for i, value in enumerate(doc.get("skillIds") or []):
+        refs = [(f"skillIds[{i}]", v) for i, v in enumerate(doc.get("skillIds") or [])]
+        key = cells_key(doc)
+        for j, cell in enumerate(doc[key] if key else []):
+            if isinstance(cell, dict) and isinstance(cell.get("skillIds"), list):
+                refs += [(f"{key}[{j}].skillIds[{i}]", v) for i, v in enumerate(cell["skillIds"])]
+        for where, value in refs:
             value = str(value).strip()
             skill_type = repo_skill_types.get(value)
             if skill_type is not None and skill_type not in DETECTION_SKILL_TYPES:
                 problems.append(
-                    f"'skillIds[{i}]' is the {skill_type.value} skill {value!r} "
+                    f"'{where}' is the {skill_type.value} skill {value!r} "
                     f"from skills/; only triage and investigation skills can be "
                     f"attached to a detection"
                 )
             elif value in removed:
                 problems.append(
-                    f"'skillIds[{i}]' names skill {value!r}, which this PR "
+                    f"'{where}' names skill {value!r}, which this PR "
                     f"removes from {removed[value]} (file deleted or id "
-                    f"changed). Remove it from skillIds in the same PR"
+                    f"changed). Remove it from the file in the same PR"
                 )
         if problems:
             checks.append(

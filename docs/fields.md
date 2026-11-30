@@ -104,10 +104,8 @@ introduce risk.
   - `disabled` - does not run
   - `test_mode` - runs on schedule; resulting alerts are isolated from incident correlation, used to validate tuning against production data
 - **Accepted aliases:** comparison is case-insensitive; `test` and `test-mode` both resolve to `test_mode`. Prefer the canonical values above so the YAML round-trips cleanly against `git blame`.
-- **Note:** `createDetections` does not accept a state, so the sync creates
-  every detection enabled and applies `disabled` / `test_mode` in a follow-up
-  call reported as a `set_state` row. A rule first synced as `disabled` is
-  therefore enabled for the few seconds between the two calls.
+- **Note:** a new detection is created directly in this state, so a
+  `test_mode` or `disabled` rule never runs as `enabled`, not even briefly.
 
 ```yaml
 state: "test_mode"
@@ -475,7 +473,7 @@ query: |-
 
 A list of named query fragments with exactly one designated as the trigger. The trigger cell unions or joins the others using `@CellName` references. Cells may also reference each other (chained composition), not only the trigger.
 
-- **Type:** list of `{name, query, trigger?}`
+- **Type:** list of `{name, query, trigger?}`, plus at most one `triage` and one `investigation` cell (below)
 - **Constraints:** at least one cell, exactly one with `trigger: true`, names unique and non-empty. A **new** detection additionally has its cell names restricted to letters, digits, spaces, `_` and `-` by the create API; the update path does not re-check, so detections that predate the rule keep other characters and stay manageable here. The PR check flags the difference as a warning rather than an error, because it cannot tell a create from an update without tenant access.
 - **Alias:** `detectionCells:` is accepted as a synonym for `cells:` for compatibility with YAMLs copied from internal Vega repositories.
 - **Note:** write cell references as `@CellName`. Vega rewrites them into a canonical `@cells:<ref>/CellName` form on save, so the UI and the API show the longer version - that is the same reference, and the reconciler compares the two as equal rather than rewriting your detection on every sync.
@@ -503,6 +501,40 @@ cells:
       @cred-tool-execution, @lsa-dump-cmdline
 ```
 
+#### Triage and investigation cells
+
+A detection's Triage Agent and its investigation instructions are cells too,
+with a `type`:
+
+```yaml
+cells:
+  - name: "trigger"
+    trigger: true
+    query: |-
+      @EDR-Events
+      | where process.cmd_line contains "lsadump::sam"
+  - name: "Triage"
+    type: triage            # triage | investigation; query cells leave it out
+    instructions: "Check whether the host is a domain controller before escalating."
+    skillIds: ["<skill id>"]
+```
+
+- **`triage`:** at most one, only in `alert` mode. `instructions` at most
+  16 KB, at most 20 `skillIds`. Its skills are attached to the detection; the
+  sync adds them to the detection's skills, so they don't need repeating in
+  the top-level `skillIds`.
+- **`investigation`:** at most one, any mode but `monitor`. Needs
+  `instructions`, `skillIds` or both; `instructions` at most 4,000 characters,
+  at most 10 `skillIds`. Its skills stay on the cell and are not added to the
+  detection's skills.
+- Neither has a `query` or `trigger`; `instructions` and `skillIds` are not
+  allowed on a query cell. `skillIds` may name a skill in this repository by
+  its `id`, as in the top-level `skillIds`.
+- **Leaving it out keeps it.** A file without a triage or investigation cell
+  leaves the detection's own cell, made in the Vega UI, as it is. The pull
+  writes the cell into new files. When the file changes `mode` to one the
+  cell is not allowed in, the cell is left out of the update.
+
 #### Referencing data sources
 
 | Form | Notes |
@@ -514,6 +546,34 @@ cells:
 Only data sources with a configured connector in your tenant are
 queryable. The sync workflow's `createDetections` call rejects detections
 that reference data sources that are not connected.
+
+## Library detection files
+
+A detection added from the Vega library has a short file: four keys, plus
+any of the fields below that you change. See the README section "Vega library
+detections" for what each change does.
+
+| Key | Rule |
+|---|---|
+| `id` | Required. The id of the detection in the Vega library, a lowercase UUID. The tenant's copy has it as its `externalId`, so it does not change when the detection is removed and added again. |
+| `name` | Optional, a non-empty string when set. For reading only: the sync never sends it, and the pull keeps it in step with Vega. |
+| `library` | Required, `true`. Marks the file as a library file. |
+| `state` | Required. `enabled`, `disabled` or `test_mode` (also `test` / `test-mode`). A missing library detection is added in this state. |
+
+These fields may also be set: `severity`, `mitreTechniques`, `references`,
+`deduplicationFields`, `deduplicationWindowSeconds`, `actorFields`,
+`targetFields`, `logicDescription`, `attackScenario`, `frequencyCron` and
+`lookBackSeconds`, with the same rules as in a regular detection file. A value
+that differs from the detection is saved as your override on the next sync, and
+the PR check warns about it: the detection stays connected to the library, and
+the field keeps your value instead of Vega's updates. Only changed fields are
+sent, because Vega keeps every field it is sent as an override. Removing a field
+from the file does not undo its override; reset it in the Vega UI. The pull
+keeps the fields the file sets in step with the tenant. A `lookBackSeconds`
+shorter than the schedule (the file's `frequencyCron`, or the detection's when
+the file has none) is blocked. Any other key fails the PR check. The sync looks
+each new id up in the library before it writes anything, and blocks an id that
+is not there.
 
 ## Fields the YAML schema does NOT expose
 
@@ -553,6 +613,7 @@ the check runs without tenant access and cannot tell which a YAML will become.
 | Exactly one of `query` / `cells` is present (not both, not neither) | translator | PR red |
 | Multi-cell with exactly one trigger cell, names unique and non-empty | translator | PR red |
 | Cell names outside `[A-Za-z0-9 _-]` | translator | PR yellow - warning only, fatal only if the detection is new |
+| Library files carry `id`, `name`, `library: true`, `state` and only the overridable fields; `id` is a lowercase UUID; `lookBackSeconds` >= `frequencyCron` when both are set | translator | PR red, the key named |
 
 ## Validated at sync time (post-merge)
 
@@ -567,3 +628,4 @@ workflow runs without a tenant secret, so it also passes on fork PRs).
 | `mitreTechniques` exist in the ATT&CK catalogue | `createDetections` rejects unknown technique IDs |
 | `groupingField`, `actorFields`, `targetFields` are normalized fields in your tenant | `createDetections` rejects with `... is not a valid normalized field` |
 | KQL semantic correctness (does it match the right events?) | Runtime (you'll see it in detection hits or lack of them) |
+| A library file's `id` is in the Vega library | The sync and its dry run block the file |

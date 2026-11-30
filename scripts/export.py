@@ -34,18 +34,31 @@ from .labels import is_managed_label, label_key
 from .memory_reconciler import is_no_op as memory_is_no_op
 from .memory_translator import MemorySpec, parse_memory
 from .reconciler import (
+    cells_the_mode_allows,
     frequency_equal,
+    library_field_changes,
     is_no_op_update,
     normalise_cell_query,
+    with_ui_context_cells,
 )
 from .skill_reconciler import is_no_op as skill_is_no_op
 from .skill_translator import SkillSpec, parse_skill, split_frontmatter
-from .translator import frequency_interval_seconds, yaml_to_update_input
+from .translator import (
+    CONTEXT_CELL_TYPES,
+    LIBRARY_EDIT_KEYS,
+    cell_type,
+    cells_key,
+    frequency_interval_seconds,
+    library_state_input,
+    map_skill_ids,
+    yaml_to_update_input,
+)
 from .utils import format_utc, parse_time
 
 DETECTION_KEY_ORDER: tuple[str, ...] = (
     "id",
     "name",
+    "library",
     "severity",
     "state",
     "frequencyCron",
@@ -228,31 +241,41 @@ def _single_trigger(cells: list[dict[str, Any]]) -> bool:
 
 
 def _cells(
-    doc: dict[str, Any], vega_cells: list[dict[str, Any]], existing: dict[str, Any]
+    doc: dict[str, Any],
+    vega_cells: list[dict[str, Any]],
+    existing: dict[str, Any],
+    skill_external_ids: dict[str, str],
 ) -> None:
-    cells_key = next(
-        (k for k in ("cells", "detectionCells") if isinstance(existing.get(k), list)),
-        None,
-    )
-    if cells_key is None and (
-        "query" in existing or not existing
-    ) and _single_trigger(vega_cells):
+    key = cells_key(existing)
+    if key is None and ("query" in existing or not existing) and _single_trigger(vega_cells):
         doc["query"] = _cell_text(vega_cells[0].get("query"), existing.get("query"))
         return
-    cells_key = cells_key or "cells"
+    key = key or "cells"
     previous = {
         c.get("name"): c
-        for c in existing.get(cells_key) or []
+        for c in existing.get(key) or []
         if isinstance(c, dict)
     }
     by_name = {c.get("name"): c for c in vega_cells}
-    ordered = [n for n in previous if n in by_name] + [
-        n for n in by_name if n not in previous
-    ]
+    new_names = sorted(
+        (n for n in by_name if n not in previous),
+        key=lambda n: cell_type(by_name[n]) in CONTEXT_CELL_TYPES,
+    )
+    ordered = [n for n in previous if n in by_name] + new_names
     out: list[dict[str, Any]] = []
     for name in ordered:
         vega_cell = by_name[name]
         prev = previous.get(name) or {}
+        kind = cell_type(vega_cell)
+        if kind in CONTEXT_CELL_TYPES:
+            context: dict[str, Any] = {"name": name, "type": kind.lower()}
+            if vega_cell.get("instructions"):
+                context["instructions"] = vega_cell["instructions"]
+            skills = [skill_external_ids.get(s, s) for s in vega_cell.get("skillIds") or []]
+            if skills:
+                context["skillIds"] = _keep_order(skills, prev.get("skillIds"))
+            out.append(context)
+            continue
         cell: dict[str, Any] = {
             "name": name,
             "query": _cell_text(vega_cell.get("query"), prev.get("query")),
@@ -260,7 +283,7 @@ def _cells(
         if vega_cell.get("trigger") or "trigger" in prev:
             cell["trigger"] = bool(vega_cell.get("trigger"))
         out.append(cell)
-    doc[cells_key] = out
+    doc[key] = out
 
 
 def detection_file(
@@ -305,13 +328,76 @@ def detection_file(
     _grouping(doc, vega, existing)
     for key in ("actorFields", "targetFields"):
         _set_list(doc, key, list(vega.get(key) or []), existing)
+    # A skill on the triage cell of an alert detection is written there only;
+    # the forward sync adds it back to the detection's skills. Other modes take
+    # no detection skills at all.
+    alert = str(vega.get("mode") or "ALERT").upper() == "ALERT"
+    cell_skills = {
+        s
+        for c in vega.get("cells") or []
+        if cell_type(c) == "TRIAGE" or not alert
+        for s in c.get("skillIds") or []
+    }
     skill_ids = sorted(
-        {skill_external_ids.get(s["id"], s["id"]) for s in vega.get("skills") or []}
+        {
+            skill_external_ids.get(s["id"], s["id"])
+            for s in vega.get("skills") or []
+            if s["id"] not in cell_skills
+        }
     )
     _set_list(doc, "skillIds", _keep_order(skill_ids, existing.get("skillIds")), existing)
     _ui_owned_unless_set(doc, vega, existing)
-    _cells(doc, list(vega.get("cells") or []), existing)
+    # A tenant can keep a triage or investigation cell its mode no longer
+    # allows; writing it would give the file a cell it can't have.
+    cells = cells_the_mode_allows(list(vega.get("cells") or []), str(vega.get("mode") or "ALERT").upper())
+    _cells(doc, cells, existing, skill_external_ids)
     return doc
+
+
+def library_file(vega: dict[str, Any], existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    # The fields the file sets follow the tenant, like a custom file does: a
+    # change made in the UI, or a Vega update to a field nobody overrode, comes
+    # back into Git. Fields the file doesn't set stay out of it.
+    fields = {k: existing[k] for k in LIBRARY_EDIT_KEYS if k in (existing or {})}
+    payload = _library_payload(existing)
+    for key in library_field_changes(payload["edits"] if payload else {}, vega):
+        value = vega.get(key)
+        fields[key] = value.lower() if key == "severity" and isinstance(value, str) else value
+    return {
+        "id": vega["externalId"],
+        "name": vega["name"],
+        "library": True,
+        "state": str(vega.get("state") or "ENABLED").lower(),
+        **fields,
+    }
+
+
+def _library_payload(doc: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not doc:
+        return None
+    try:
+        return library_state_input(doc)
+    except (ValueError, KeyError):
+        return None
+
+
+def library_matches(doc: dict[str, Any], vega: dict[str, Any]) -> bool:
+    payload = _library_payload(doc)
+    return (
+        payload is not None
+        and payload["state"] == vega.get("state")
+        and doc.get("name") == vega.get("name")
+        and not library_field_changes(payload["edits"], vega)
+    )
+
+
+def verify_library(text: str, vega: dict[str, Any]) -> None:
+    doc = load_detection_doc(text)
+    if str(doc.get("id")) != vega["externalId"] or not library_matches(doc, vega):
+        raise ExportError(
+            f"{vega['externalId']}: the library detection as it is in the "
+            f"tenant does not pass this repository's validation"
+        )
 
 
 def detection_payload(
@@ -324,9 +410,14 @@ def detection_payload(
     when the file is not valid.
     """
     payload = yaml_to_update_input(doc)
-    payload["skillIds"] = [
-        skill_tenant_ids.get(str(s).strip(), str(s).strip())
-        for s in payload["skillIds"]
+
+    def to_tenant_id(skill_id: str) -> str:
+        return skill_tenant_ids.get(skill_id, skill_id)
+
+    payload["skillIds"] = map_skill_ids(payload["skillIds"], to_tenant_id)
+    payload["cells"] = [
+        {**c, "skillIds": map_skill_ids(c["skillIds"], to_tenant_id)} if c.get("skillIds") else c
+        for c in payload["cells"]
     ]
     return payload
 
@@ -339,7 +430,7 @@ def detection_matches(
         payload = detection_payload(doc, skill_tenant_ids)
     except ValueError:
         return False
-    return is_no_op_update(payload, vega)
+    return is_no_op_update(with_ui_context_cells(payload, vega), vega)
 
 
 # --------------------------------------------------------------------------
@@ -674,7 +765,7 @@ def verify_detection(
             f"not pass this repository's validation: {e}"
         ) from None
     if str(doc.get("id")) != vega["externalId"] or not is_no_op_update(
-        payload, vega
+        with_ui_context_cells(payload, vega), vega
     ):
         raise ExportError(
             f"{vega['externalId']}: the exported file would still differ from "

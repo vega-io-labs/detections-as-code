@@ -41,6 +41,8 @@ from .export import (
     ExportError,
     detection_file,
     detection_matches,
+    library_file,
+    library_matches,
     memory_file,
     memory_matches,
     render,
@@ -48,10 +50,12 @@ from .export import (
     skill_matches,
     slug,
     verify_detection,
+    verify_library,
     verify_memory,
     verify_skill,
 )
 from .labels import label_ids_by_name, managed_label_id
+from .translator import is_library_file
 from .memory_reconciler import (
     MemoriesUnavailable,
     MemoryState,
@@ -183,19 +187,35 @@ def pull_detections(
     taken = {f.path for f in files.values()}
     changes: list[Change] = []
     notes: list[str] = []
+    # Library detections are pulled only once the repository manages one: a
+    # merged library file is labelled, and deleting it then removes the
+    # detection, so a repository has to opt in by committing the first one.
+    manages_library = any(is_library_file(f.doc) for f in files.values())
+    skipped_library = 0
 
     for ext_id, vega in tenant.items():
         current = files.get(ext_id)
-        # Library detections are Vega's: the sync never deletes them and this
-        # never writes them, unless a file here already claims one.
-        if current is None and is_library(vega):
+        library = is_library(vega)
+        if library and current is None and not manages_library:
+            skipped_library += 1
             continue
-        if current is not None and detection_matches(current.doc, vega, ext_to_tenant):
+        if current is not None and (
+            library_matches(current.doc, vega)
+            if library
+            else detection_matches(current.doc, vega, ext_to_tenant)
+        ):
             continue
-        doc = detection_file(vega, current.doc if current else None, tenant_to_ext)
+        doc = (
+            library_file(vega, current.doc if current and is_library_file(current.doc) else None)
+            if library
+            else detection_file(vega, current.doc if current else None, tenant_to_ext)
+        )
         text = render(doc, current.text if current else None, DETECTION_KEY_ORDER)
         try:
-            verify_detection(text, vega, ext_to_tenant)
+            if library:
+                verify_library(text, vega)
+            else:
+                verify_detection(text, vega, ext_to_tenant)
         except ExportError as e:
             notes.append(f"Detection {vega.get('name') or ext_id!r} not pulled: {e}")
             continue
@@ -224,6 +244,12 @@ def pull_detections(
                 )
             )
 
+    if skipped_library:
+        notes.append(
+            f"{skipped_library} Vega library detection(s) not pulled: commit one "
+            f"library file (id, name, library: true, state) to manage library "
+            f"detections from Git"
+        )
     for ext_id, current in files.items():
         if ext_id not in tenant:
             changes.append(

@@ -33,6 +33,7 @@ from .plan import (
     Write,
 )
 from .reconciler import DetectionPlan
+from .translator import cells_key, map_skill_ids
 from .skill_translator import (
     SkillSpec,
     parse_skill,
@@ -265,24 +266,38 @@ def resolve_detection_skill_ids(
     repo_ids = {spec.external_id for spec in specs}
     resolved: list[dict[str, Any]] = []
     unresolved: dict[str, list[str]] = {}
+
+    def swap(doc_id: str, values: list[Any]) -> list[str]:
+        def to_tenant_id(value: str) -> str:
+            if value in repo_ids and value not in tenant_ids:
+                unresolved.setdefault(doc_id, []).append(value)
+            return tenant_ids.get(value, value) if value in repo_ids else value
+
+        return map_skill_ids(values, to_tenant_id)
+
+    def names_repo_skill(values: Any) -> bool:
+        return isinstance(values, list) and any(str(v).strip() in repo_ids for v in values)
+
     for doc in yaml_detections:
-        values = doc.get("skillIds")
-        if not isinstance(values, list) or not any(
-            str(v).strip() in repo_ids for v in values
-        ):
+        doc_id = str(doc.get("id")).strip()
+        key = cells_key(doc)
+        cells = doc[key] if key else []
+        cell_hit = any(isinstance(c, dict) and names_repo_skill(c.get("skillIds")) for c in cells)
+        top_hit = names_repo_skill(doc.get("skillIds"))
+        if not top_hit and not cell_hit:
             resolved.append(doc)
             continue
-        out: list[str] = []
-        for value in values:
-            value = str(value).strip()
-            if value in repo_ids:
-                if value in tenant_ids:
-                    value = tenant_ids[value]
-                else:
-                    unresolved.setdefault(str(doc.get("id")).strip(), []).append(value)
-            if value not in out:
-                out.append(value)
-        resolved.append({**doc, "skillIds": out})
+        new = dict(doc)
+        if top_hit:
+            new["skillIds"] = swap(doc_id, doc["skillIds"])
+        if cell_hit:
+            new[key] = [
+                {**c, "skillIds": swap(doc_id, c["skillIds"])}
+                if isinstance(c, dict) and isinstance(c.get("skillIds"), list)
+                else c
+                for c in cells
+            ]
+        resolved.append(new)
     return resolved, unresolved
 
 
@@ -306,7 +321,6 @@ def hold_back_detections(
             if not missing:
                 keep.append(entry)
                 continue
-            plan.create_state_overrides.pop(entry.external_id, None)
             plan.blocked.append(
                 Blocked(
                     kind,
